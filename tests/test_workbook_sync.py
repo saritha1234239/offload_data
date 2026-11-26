@@ -319,6 +319,45 @@ class WorkbookSyncTests(unittest.TestCase):
             self.assertNotIn("token", saved_config)
             self.assertIn("DASHBOARD_UPLOAD_TOKEN=", env_path.read_text(encoding="utf-8"))
 
+    def test_sync_retries_a_brief_failure_and_logs_each_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "dashboard-sync.log"
+            outcomes = [WorkbookSyncError("Dashboard upload failed with HTTP 503."), "Dashboard updated: 8 records."]
+            waits = []
+
+            def fake_sync():
+                outcome = outcomes.pop(0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+            with (
+                patch.object(local_sync, "CONFIG_DIRECTORY", Path(directory)),
+                patch.object(local_sync, "LOG_PATH", log_path),
+                patch.object(local_sync, "sync_once", side_effect=fake_sync),
+            ):
+                local_sync.sync_with_retry(attempts=3, delays=(15, 30), sleep=waits.append)
+
+            self.assertEqual(waits, [15])
+            log = log_path.read_text(encoding="utf-8")
+            self.assertIn("Attempt 1/3 failed: Dashboard upload failed with HTTP 503.", log)
+            self.assertIn("Dashboard updated: 8 records. (attempt 2)", log)
+
+    def test_sync_gives_up_after_the_last_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "dashboard-sync.log"
+            waits = []
+            with (
+                patch.object(local_sync, "CONFIG_DIRECTORY", Path(directory)),
+                patch.object(local_sync, "LOG_PATH", log_path),
+                patch.object(local_sync, "sync_once", side_effect=WorkbookSyncError("offline")),
+            ):
+                with self.assertRaises(WorkbookSyncError):
+                    local_sync.sync_with_retry(attempts=3, delays=(15, 30), sleep=waits.append)
+
+            self.assertEqual(waits, [15, 30])
+            self.assertIn("Attempt 3/3 failed: offline", log_path.read_text(encoding="utf-8"))
+
     def test_graph_download_uses_bearer_token_and_file_scoped_endpoint(self):
             class FakeApplication:
                 def __init__(self, client_id, authority, client_credential):

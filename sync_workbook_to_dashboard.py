@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -24,6 +25,10 @@ CONFIG_DIRECTORY = Path(
     or Path.home()
 ) / "OffloadDashboard"
 CONFIG_PATH = CONFIG_DIRECTORY / "sync-config.json"
+LOG_PATH = CONFIG_DIRECTORY / "dashboard-sync.log"
+MAX_LOG_BYTES = 512 * 1024
+RETRY_ATTEMPTS = 4
+RETRY_DELAYS = (15, 30, 60)
 
 
 def _read_workbook(path):
@@ -115,10 +120,39 @@ def sync_once():
         ) from exc
     if not result.get("ok"):
         raise WorkbookSyncError(result.get("error", "The dashboard rejected the workbook upload."))
-    print(
+    message = (
         f"Dashboard updated: {result['rows']:,} records "
         f"(version {result['version'][:12]})."
     )
+    print(message)
+    return message
+
+
+def write_log(line):
+    """Keep a short run history; Task Scheduler history is off on this laptop."""
+    try:
+        CONFIG_DIRECTORY.mkdir(parents=True, exist_ok=True)
+        if LOG_PATH.is_file() and LOG_PATH.stat().st_size > MAX_LOG_BYTES:
+            os.replace(LOG_PATH, LOG_PATH.with_suffix(".old.log"))
+        with LOG_PATH.open("a", encoding="utf-8") as log:
+            log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
+    except OSError:
+        pass
+
+
+def sync_with_retry(attempts=RETRY_ATTEMPTS, delays=RETRY_DELAYS, sleep=time.sleep):
+    """Retry brief failures: the workbook mid-rewrite, a Render restart, a network blip."""
+    for attempt in range(1, attempts + 1):
+        try:
+            message = sync_once()
+        except (OSError, WorkbookSyncError) as exc:
+            write_log(f"Attempt {attempt}/{attempts} failed: {exc}")
+            if attempt == attempts:
+                raise
+            sleep(delays[min(attempt - 1, len(delays) - 1)])
+        else:
+            write_log(message if attempt == 1 else f"{message} (attempt {attempt})")
+            return message
 
 
 def allow_task_on_battery(task_name):
@@ -192,7 +226,7 @@ def main():
         elif args.remove_task:
             remove_task()
         else:
-            sync_once()
+            sync_with_retry()
     except (OSError, subprocess.CalledProcessError, WorkbookSyncError) as exc:
         print(f"Workbook sync failed: {exc}", file=sys.stderr)
         return 1
