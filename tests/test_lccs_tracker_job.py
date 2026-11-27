@@ -314,6 +314,42 @@ class TrackerJobTests(unittest.TestCase):
                                    attempts=2, wait_seconds=1, sleep=lambda _seconds: None)
             self.assertEqual(job.call_count, 2)
 
+    def test_unreachable_lccs_is_retried_until_the_vpn_connects(self):
+        from lccs_tracker_job import refresh_with_retry
+
+        class OperationalError(Exception):
+            pass
+
+        calls = []
+
+        def offline_then_ok(*args):
+            calls.append(1)
+            if len(calls) < 3:
+                raise OperationalError(2003, "Can't connect to MySQL server on '10.10.168.16'")
+            return {"total": 1}
+
+        waits = []
+        log_patch = unittest.mock.patch("lccs_tracker_job._log")
+        log_patch.start()
+        self.addCleanup(log_patch.stop)
+        with unittest.mock.patch("lccs_tracker_job.refresh", side_effect=offline_then_ok):
+            result = refresh_with_retry(self.path, date(2026, 11, 16), date(2026, 11, 16),
+                                        sleep=waits.append)
+        self.assertEqual((result, waits), ({"total": 1}, [120, 120]))
+
+        offline = OperationalError(2003, "unreachable")
+        with unittest.mock.patch("lccs_tracker_job.refresh", side_effect=offline) as job:
+            with self.assertRaises(OperationalError):
+                refresh_with_retry(self.path, date(2026, 11, 16), date(2026, 11, 16),
+                                   sleep=lambda _seconds: None)
+        self.assertEqual(job.call_count, 13)  # 12 waits of 2 minutes fit in the 25-minute budget
+
+        with unittest.mock.patch("lccs_tracker_job.refresh", side_effect=OperationalError(1045, "denied")) as job:
+            with self.assertRaises(OperationalError):
+                refresh_with_retry(self.path, date(2026, 11, 16), date(2026, 11, 16),
+                                   sleep=lambda _seconds: self.fail("wrong password must not retry"))
+        self.assertEqual(job.call_count, 1)
+
     def test_duplicate_ids_across_sheets_stop_refresh(self):
         refresh(self.path, date(2026, 11, 16), date(2026, 11, 16), source_rows=[source(1, "M1")])
         workbook = openpyxl.load_workbook(self.path)

@@ -81,6 +81,9 @@ class WorkbookLockedError(TrackerJobError):
 # The hourly task is stopped after 30 minutes, so retry for at most 25.
 LOCK_RETRY_SECONDS = 300
 LOCK_RETRY_ATTEMPTS = 6
+CONNECT_RETRY_SECONDS = 120
+RETRY_BUDGET_SECONDS = 25 * 60
+LCCS_UNREACHABLE_CODES = (2003, 2013)
 
 
 def mysql_query(query):
@@ -485,18 +488,36 @@ def refresh(workbook_path, from_date, to_date, hub_code=None, source_rows=None):
     return result
 
 
+def is_lccs_unreachable(exc):
+    """MySQL 2003/2013: no route to LCCS yet, e.g. VPN still connecting after start-up."""
+    return (type(exc).__name__ == "OperationalError" and bool(exc.args)
+            and exc.args[0] in LCCS_UNREACHABLE_CODES)
+
+
 def refresh_with_retry(workbook_path, from_date, to_date, hub_code=None,
-                       attempts=LOCK_RETRY_ATTEMPTS, wait_seconds=LOCK_RETRY_SECONDS, sleep=time.sleep):
-    """Refresh, waiting and retrying while the workbook is open in desktop Excel."""
-    for attempt in range(1, attempts + 1):
+                       attempts=LOCK_RETRY_ATTEMPTS, wait_seconds=LOCK_RETRY_SECONDS, sleep=time.sleep,
+                       connect_wait_seconds=CONNECT_RETRY_SECONDS, retry_budget_seconds=RETRY_BUDGET_SECONDS):
+    """Refresh, retrying while the workbook is open in desktop Excel or LCCS is unreachable."""
+    waited = 0
+    lock_attempt = 0
+    while True:
         try:
             return refresh(workbook_path, from_date, to_date, hub_code)
         except WorkbookLockedError as exc:
-            if attempt == attempts:
+            lock_attempt += 1
+            if lock_attempt == attempts or waited + wait_seconds > retry_budget_seconds:
                 raise
-            _log(f"Workbook is locked (attempt {attempt} of {attempts}); retrying in "
+            _log(f"Workbook is locked (attempt {lock_attempt} of {attempts}); retrying in "
                  f"{wait_seconds // 60} minutes. {exc}")
             sleep(wait_seconds)
+            waited += wait_seconds
+        except Exception as exc:
+            if not is_lccs_unreachable(exc) or waited + connect_wait_seconds > retry_budget_seconds:
+                raise
+            _log(f"LCCS not reachable yet (office network/VPN?); retrying in "
+                 f"{connect_wait_seconds // 60} minutes.")
+            sleep(connect_wait_seconds)
+            waited += connect_wait_seconds
 
 
 def saved_workbook():
@@ -548,7 +569,29 @@ def install_task():
         check=True, capture_output=True, text=True,
     )
     allow_task_on_battery(TASK_NAME)
-    print(f"Scheduled '{TASK_NAME}' every hour while you are signed in. Log: {LOG_PATH}")
+    add_start_up_triggers(TASK_NAME)
+    print(f"Scheduled '{TASK_NAME}' every hour, at sign-in and on wake. Log: {LOG_PATH}")
+
+
+def add_start_up_triggers(task_name):
+    """Also refresh 1 minute after sign-in and after the laptop wakes from sleep."""
+    script = (
+        f"$t = Get-ScheduledTask -TaskName '{task_name}'; "
+        "$hourly = @($t.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger' }); "
+        "$logon = New-ScheduledTaskTrigger -AtLogOn -User \"$env:USERDOMAIN\\$env:USERNAME\"; "
+        "$logon.Delay = 'PT1M'; "
+        "$class = Get-CimClass -Namespace Root/Microsoft/Windows/TaskScheduler -ClassName MSFT_TaskEventTrigger; "
+        "$wake = New-CimInstance -CimClass $class -ClientOnly; "
+        "$wake.Enabled = $true; $wake.Delay = 'PT1M'; "
+        "$wake.Subscription = '<QueryList><Query Id=\"0\" Path=\"System\"><Select Path=\"System\">"
+        "*[System[Provider[@Name=''Microsoft-Windows-Power-Troubleshooter''] and EventID=1]]"
+        "</Select></Query></QueryList>'; "
+        "Set-ScheduledTask -TaskName $t.TaskName -Trigger ($hourly + $logon + $wake) | Out-Null"
+    )
+    subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        check=True, capture_output=True, text=True,
+    )
 
 
 def remove_task():
