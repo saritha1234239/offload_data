@@ -358,6 +358,46 @@ class WorkbookSyncTests(unittest.TestCase):
             self.assertEqual(waits, [15, 30])
             self.assertIn("Attempt 3/3 failed: offline", log_path.read_text(encoding="utf-8"))
 
+    def test_onedrive_check_warns_only_after_15_minutes_pending_and_logs_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "dashboard-sync.log"
+            clock = [1000.0]
+            statuses = ["Sync pending", "Sync pending", "Sync pending", "Available on this device"]
+            with (
+                patch.object(local_sync, "CONFIG_DIRECTORY", Path(directory)),
+                patch.object(local_sync, "LOG_PATH", log_path),
+                patch.object(local_sync, "SYNC_STATE_PATH", Path(directory) / "state.json"),
+            ):
+                def check():
+                    return local_sync.check_onedrive_sync(
+                        "tracker.xlsx", status_reader=lambda _: statuses.pop(0), now=lambda: clock[0]
+                    )
+
+                check()
+                clock[0] += 10 * 60
+                check()
+                self.assertFalse(log_path.exists())
+                clock[0] += 10 * 60
+                check()
+                log = log_path.read_text(encoding="utf-8")
+                self.assertIn('WARNING: OneDrive status has been "Sync pending" for 20 min', log)
+                clock[0] += 5 * 60
+                check()
+                self.assertIn("OneDrive sync recovered after 25 min", log_path.read_text(encoding="utf-8"))
+                self.assertEqual(json.loads((Path(directory) / "state.json").read_text()), {})
+
+    def test_onedrive_check_is_quiet_when_synced_or_status_unknown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "dashboard-sync.log"
+            with (
+                patch.object(local_sync, "CONFIG_DIRECTORY", Path(directory)),
+                patch.object(local_sync, "LOG_PATH", log_path),
+                patch.object(local_sync, "SYNC_STATE_PATH", Path(directory) / "state.json"),
+            ):
+                local_sync.check_onedrive_sync("t.xlsx", status_reader=lambda _: "Available on this device")
+                local_sync.check_onedrive_sync("t.xlsx", status_reader=lambda _: None)
+            self.assertFalse(log_path.exists())
+
     def test_graph_download_uses_bearer_token_and_file_scoped_endpoint(self):
             class FakeApplication:
                 def __init__(self, client_id, authority, client_credential):

@@ -29,6 +29,17 @@ LOG_PATH = CONFIG_DIRECTORY / "dashboard-sync.log"
 MAX_LOG_BYTES = 512 * 1024
 RETRY_ATTEMPTS = 4
 RETRY_DELAYS = (15, 30, 60)
+SYNC_STATE_PATH = CONFIG_DIRECTORY / "onedrive-sync-state.json"
+SYNC_WARNING_MINUTES = 15
+# Same "Availability status" column Explorer shows; the low-level cloud-file
+# state is not set on this laptop's OneDrive files, so it cannot be used.
+ONEDRIVE_STATUS_SCRIPT = (
+    "$p = $env:OFFLOAD_WORKBOOK_PATH; "
+    "$d = (New-Object -ComObject Shell.Application).Namespace((Split-Path $p)); "
+    "$i = $d.ParseName((Split-Path $p -Leaf)); "
+    "foreach ($n in 0..400) { if ($d.GetDetailsOf($null, $n) -eq 'Availability status') "
+    "{ $d.GetDetailsOf($i, $n); break } }"
+)
 
 
 def _read_workbook(path):
@@ -140,6 +151,65 @@ def write_log(line):
         pass
 
 
+def onedrive_status(workbook_path):
+    """Return Explorer's OneDrive status for the workbook, e.g. "Sync pending"."""
+    try:
+        completed = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ONEDRIVE_STATUS_SCRIPT],
+            capture_output=True, text=True, timeout=60,
+            env={**os.environ, "OFFLOAD_WORKBOOK_PATH": str(workbook_path)},
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    status = completed.stdout.strip().replace("‎", "").replace("‏", "")
+    return status or None
+
+
+def check_onedrive_sync(workbook_path, status_reader=onedrive_status, now=time.time):
+    """Warn in the log once the online workbook has fallen behind for 15+ minutes."""
+    status = status_reader(workbook_path)
+    if not status:
+        return None
+    try:
+        state = json.loads(SYNC_STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    pending_since = state.get("pendingSince")
+    if status.startswith("Available"):
+        if pending_since is not None:
+            minutes = int((now() - pending_since) // 60)
+            if minutes >= SYNC_WARNING_MINUTES:
+                write_log(f"OneDrive sync recovered after {minutes} min; the online workbook is up to date.")
+            _save_sync_state({})
+        return status
+    if pending_since is None:
+        pending_since = now()
+        _save_sync_state({"pendingSince": pending_since})
+    minutes = int((now() - pending_since) // 60)
+    if minutes >= SYNC_WARNING_MINUTES:
+        write_log(
+            f"WARNING: OneDrive status has been \"{status}\" for {minutes} min; "
+            "the online workbook is behind the laptop copy."
+        )
+    return status
+
+
+def _save_sync_state(state):
+    try:
+        CONFIG_DIRECTORY.mkdir(parents=True, exist_ok=True)
+        SYNC_STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def configured_workbook_path():
+    try:
+        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))["workbookPath"]
+    except (OSError, KeyError, ValueError):
+        return None
+
+
 def sync_with_retry(attempts=RETRY_ATTEMPTS, delays=RETRY_DELAYS, sleep=time.sleep):
     """Retry brief failures: the workbook mid-rewrite, a Render restart, a network blip."""
     for attempt in range(1, attempts + 1):
@@ -226,7 +296,12 @@ def main():
         elif args.remove_task:
             remove_task()
         else:
-            sync_with_retry()
+            try:
+                sync_with_retry()
+            finally:
+                workbook_path = configured_workbook_path()
+                if workbook_path:
+                    check_onedrive_sync(workbook_path)
     except (OSError, subprocess.CalledProcessError, WorkbookSyncError) as exc:
         print(f"Workbook sync failed: {exc}", file=sys.stderr)
         return 1
