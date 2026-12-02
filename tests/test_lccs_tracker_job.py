@@ -163,8 +163,29 @@ class TrackerJobTests(unittest.TestCase):
                 source_rows=[source(1, "M1", day=datetime(2026, 11, 20, 0, 0)),
                              source(2, "M2", day="2026-11-21T00:00:00")])
         sheet = self.sheet()
-        self.assertEqual([sheet["D2"].value, sheet["D3"].value], ["2026-11-20", "2026-11-21"])
+        self.assertEqual([sheet["D2"].value.date(), sheet["D3"].value.date()],
+                         [date(2026, 11, 20), date(2026, 11, 21)])
+        self.assertEqual(sheet["D2"].number_format, "dd-mm-yyyy")  # shown day-month-year
+        self.assertEqual(sheet["D400"].number_format, "dd-mm-yyyy")  # empty cells below the data too
         self.assertEqual(_date_variants("2026-10-20T00:00:00", "North"), ["2026-10-20"])
+
+        # A second refresh reads the real dates back and keeps every row once.
+        result = refresh(self.path, date(2026, 11, 20), date(2026, 11, 21),
+                         source_rows=[source(1, "M1", day="2026-11-20"), source(2, "M2", day="2026-11-21")])
+        self.assertEqual((result["added"], result["updated"], result["total"]), (0, 2, 2))
+        self.assertEqual([r["date"] for r in parse_workbook(self.path.read_bytes())["records"]],
+                         ["2026-11-20", "2026-11-21"])
+
+    def test_rows_outside_the_refreshed_dates_keep_their_dates(self):
+        refresh(self.path, date(2026, 11, 16), date(2026, 11, 17),
+                source_rows=[source(1, "M1", day="2026-11-16"), source(2, "M2", day="2026-11-17")])
+        result = refresh(self.path, date(2026, 11, 17), date(2026, 11, 17),
+                         source_rows=[source(2, "M2", day="2026-11-17")])
+        self.assertEqual(result["total"], 2)
+        sheet = self.sheet()
+        self.assertEqual([sheet["D2"].value.date(), sheet["D3"].value.date()],
+                         [date(2026, 11, 16), date(2026, 11, 17)])
+        self.assertEqual(sheet["D2"].number_format, "dd-mm-yyyy")
 
     def test_dashboard_parser_rejects_tracker_without_rows(self):
         with self.assertRaisesRegex(WorkbookSyncError, "no dashboard rows"):

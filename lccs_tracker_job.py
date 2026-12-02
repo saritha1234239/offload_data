@@ -55,6 +55,32 @@ TRACKER_START_DATE = date(2026, 11, 16)  # first departure date the tracker hold
 SHEET_PASSWORD_ENV = "TRACKER_SHEET_PASSWORD"  # optional, in .env
 STATUS_OPTIONS = ("Ontime", "Delayed")
 STATUS_FORMULA = '"' + ",".join(STATUS_OPTIONS) + '"'
+# Date columns are stored as real Excel dates shown day-month-year; inside the job
+# they stay ISO text (YYYY-MM-DD) so comparing and sorting are unchanged.
+DATE_INDEXES = frozenset(TRACKER_COLUMNS.index(name) for name in ("Departure_Date", "LH_Pickup_date"))
+DATE_NUMBER_FORMAT = "dd-mm-yyyy"
+ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _iso_date(value):
+    """A date read from the sheet as ISO text; other values unchanged."""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return value
+
+
+def _write_value(sheet, row, column, index, value):
+    cell = sheet.cell(row, column)
+    if value in ("", None):
+        cell.value = None
+        return
+    if index in DATE_INDEXES and isinstance(value, str) and ISO_DATE.fullmatch(value.strip()):
+        cell.value = date.fromisoformat(value.strip())
+        cell.number_format = DATE_NUMBER_FORMAT
+        return
+    cell.value = _formula_for_row(value, row)
 
 # Tracker column index (0-based within D:AA) -> manual key understood by map_lccs_row.
 # ETA (XAWSARVTIME), Total Cons (docket count) and LH pickup date/time (latest
@@ -213,6 +239,7 @@ def read_existing(sheet, existing=None, loose=None):
         shipment_id = sheet.cell(row, ID_COLUMN).value
         values = [sheet.cell(row, column).value if column else None for column in columns]
         values = [_formula_template(v, row) if _is_formula(v) else v for v in values]
+        values = [_iso_date(v) if index in DATE_INDEXES else v for index, v in enumerate(values)]
         if shipment_id in (None, ""):
             # Formulas filled down below the data (e.g. Status) are not typed rows.
             if any(value not in (None, "") and not _is_formula(value) for value in values):
@@ -324,21 +351,26 @@ def write_rows(sheet, rows, loose_rows=()):
         row = first_data_row + offset
         sheet.cell(row, REGION_COLUMN).value = region or None
         sheet.cell(row, ID_COLUMN).value = shipment_id
-        for column, value in zip(columns, values):
+        for index, (column, value) in enumerate(zip(columns, values)):
             if column:
-                sheet.cell(row, column).value = None if value in ("", None) else _formula_for_row(value, row)
+                _write_value(sheet, row, column, index, value)
     loose_start = first_data_row + len(rows)
     for offset, values in enumerate(loose_rows):
         row = loose_start + offset
-        for column, value in zip(columns, values):
+        for index, (column, value) in enumerate(zip(columns, values)):
             if column:
-                sheet.cell(row, column).value = None if value in ("", None) else _formula_for_row(value, row)
+                _write_value(sheet, row, column, index, value)
 
     sheet.cell(header, REGION_COLUMN).value = REGION_HEADER
     sheet.cell(header, ID_COLUMN).value = ID_HEADER
     sheet.column_dimensions["B"].hidden = True
     sheet.column_dimensions["C"].hidden = True
     end_row = max(MIN_DROPDOWN_ROWS, loose_start + len(loose_rows) + 500)
+    # Dates typed in the 500 rows below the data also show day-month-year.
+    for index in DATE_INDEXES:
+        if columns[index]:
+            for row in range(first_data_row, loose_start + len(loose_rows) + 500):
+                sheet.cell(row, columns[index]).number_format = DATE_NUMBER_FORMAT
     _set_dropdown(sheet, "=" + NDC_FORMULA, columns[NDC_INDEX], first_data_row, end_row)
     _set_dropdown(sheet, STATUS_FORMULA, columns[STATUS_INDEX], first_data_row, end_row)
     present = [column for column in columns if column]
