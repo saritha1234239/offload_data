@@ -98,12 +98,36 @@ class TrackerJobTests(unittest.TestCase):
         self.assertEqual(result["unlisted_remarks"], ["typo"])
         self.assertEqual(self.sheet()["X2"].value, "typo")
 
-    def test_rows_typed_without_id_are_rejected(self):
+    def test_rows_typed_without_id_are_kept_below_the_lccs_rows(self):
+        refresh(self.path, date(2026, 11, 16), date(2026, 11, 16), source_rows=[source(1, "M1")])
         workbook = openpyxl.load_workbook(self.path)
-        workbook["LH Performance Tracker"]["H5"] = "manual row"
+        workbook["West"]["M4"] = "IX 1012"  # typed two rows below the data, no LCCS_ID
+        workbook["West"]["AA4"] = "Ontime"
         workbook.save(self.path)
+
+        result = refresh(self.path, date(2026, 11, 16), date(2026, 11, 16),
+                         source_rows=[source(1, "M1"), source(2, "M2"), dict(source(3, "M3"), dest_region="NORTH")])
+        self.assertEqual((result["added"], result["rows_without_id"]), (2, {"West": 1}))
+        sheet = self.sheet()
+        self.assertEqual([sheet["H2"].value, sheet["H3"].value], ["M1", "M2"])
+        self.assertEqual([sheet["C4"].value, sheet["M4"].value, sheet["AA4"].value], [None, "IX 1012", "Ontime"])
+        self.assertFalse(sheet["M4"].protection.locked)  # the team can still correct or clear it
+        self.assertTrue(sheet["M2"].protection.locked)
+        self.assertEqual(openpyxl.load_workbook(self.path)["North"]["H2"].value, "M3")
+
+        result = refresh(self.path, date(2026, 11, 16), date(2026, 11, 16),
+                         source_rows=[source(1, "M1"), source(2, "M2"), dict(source(3, "M3"), dest_region="NORTH")])
+        self.assertEqual(result["rows_without_id"], {"West": 1})  # kept once, not duplicated
+        self.assertEqual(self.sheet()["M4"].value, "IX 1012")
+        self.assertIsNone(self.sheet()["M5"].value)
+
+    def test_reading_without_a_loose_list_still_rejects_typed_rows(self):
+        from lccs_tracker_job import read_existing
+        refresh(self.path, date(2026, 11, 16), date(2026, 11, 16), source_rows=[source(1, "M1")])
+        workbook = openpyxl.load_workbook(self.path)
+        workbook["West"]["H5"] = "manual row"
         with self.assertRaisesRegex(TrackerJobError, "no LCCS_ID"):
-            refresh(self.path, date(2026, 11, 16), date(2026, 11, 16), source_rows=[])
+            read_existing(workbook["West"])
 
     def test_region_is_written_to_hidden_column_b(self):
         refresh(self.path, date(2026, 11, 16), date(2026, 11, 16), source_rows=[source(1, "M1")])

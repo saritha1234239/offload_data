@@ -200,8 +200,12 @@ def _formula_for_row(value, row):
     return value.replace(ROW_TOKEN, str(row)) if _is_formula(value) else value
 
 
-def read_existing(sheet, existing=None):
-    """Return {shipment_id: (region, values)} for rows that carry an LCCS_ID."""
+def read_existing(sheet, existing=None, loose=None):
+    """Return {shipment_id: (region, values)} for rows that carry an LCCS_ID.
+
+    Rows typed without an LCCS_ID are appended to `loose` as (sheet title, row, values)
+    so the refresh can keep them as entered; with no `loose` list they stop the refresh.
+    """
     existing = {} if existing is None else existing
     default_region = sheet.title if sheet.title in REGION_SHEETS else ""
     header, columns = layout(sheet)
@@ -212,6 +216,9 @@ def read_existing(sheet, existing=None):
         if shipment_id in (None, ""):
             # Formulas filled down below the data (e.g. Status) are not typed rows.
             if any(value not in (None, "") and not _is_formula(value) for value in values):
+                if loose is not None:
+                    loose.append((sheet.title, row, values))
+                    continue
                 raise TrackerJobError(
                     f"'{sheet.title}' row {row} has data but no {ID_HEADER}; "
                     "add rows only through the refresh job."
@@ -303,7 +310,8 @@ def _set_dropdown(sheet, formula, column, first_row, last_row):
     validation.sqref = openpyxl.worksheet.cell_range.MultiCellRange(f"{letter}{first_row}:{letter}{last_row}")
 
 
-def write_rows(sheet, rows):
+def write_rows(sheet, rows, loose_rows=()):
+    """Write LCCS rows in order, then any rows typed without an LCCS_ID below them."""
     header, columns = layout(sheet)
     first_data_row = header + 1
     last_row = max(sheet.max_row, first_data_row)
@@ -319,12 +327,18 @@ def write_rows(sheet, rows):
         for column, value in zip(columns, values):
             if column:
                 sheet.cell(row, column).value = None if value in ("", None) else _formula_for_row(value, row)
+    loose_start = first_data_row + len(rows)
+    for offset, values in enumerate(loose_rows):
+        row = loose_start + offset
+        for column, value in zip(columns, values):
+            if column:
+                sheet.cell(row, column).value = None if value in ("", None) else _formula_for_row(value, row)
 
     sheet.cell(header, REGION_COLUMN).value = REGION_HEADER
     sheet.cell(header, ID_COLUMN).value = ID_HEADER
     sheet.column_dimensions["B"].hidden = True
     sheet.column_dimensions["C"].hidden = True
-    end_row = max(MIN_DROPDOWN_ROWS, first_data_row + len(rows) + 500)
+    end_row = max(MIN_DROPDOWN_ROWS, loose_start + len(loose_rows) + 500)
     _set_dropdown(sheet, "=" + NDC_FORMULA, columns[NDC_INDEX], first_data_row, end_row)
     _set_dropdown(sheet, STATUS_FORMULA, columns[STATUS_INDEX], first_data_row, end_row)
     present = [column for column in columns if column]
@@ -332,6 +346,10 @@ def write_rows(sheet, rows):
         f"{get_column_letter(min(present))}{header}:{get_column_letter(max(present))}{end_row}"
     )
     protect_sheet(sheet, len(rows))
+    # Typed rows stay fully editable so the team can correct or clear them.
+    for row in range(loose_start, loose_start + len(loose_rows)):
+        for column in present:
+            sheet.cell(row, column).protection = Protection(locked=False)
 
 
 def protect_sheet(sheet, row_count):
@@ -381,23 +399,32 @@ def remove_title_rows(sheet):
     sheet.delete_rows(1, header - 1)
 
 
-def write_region_sheets(workbook, rows, sheets):
-    """Split rows into North/West/East/South sheets and retire the single-sheet layout."""
+def write_region_sheets(workbook, rows, sheets, loose=()):
+    """Split rows into North/West/East/South sheets and retire the single-sheet layout.
+
+    Rows typed without an LCCS_ID stay on the sheet they were typed on.
+    """
     template = sheets[0]
     by_sheet = {name: {} for name in REGION_SHEETS}
     for shipment_id, (region, values) in rows.items():
         by_sheet.setdefault(region_sheet_name(region), {})[shipment_id] = (region, values)
+    loose_by_sheet = {}
+    for title, _row, values in loose:
+        loose_by_sheet.setdefault(region_sheet_name(title), []).append(values)
+        by_sheet.setdefault(region_sheet_name(title), {})
     for name, sheet_rows in by_sheet.items():
-        if name == UNASSIGNED_SHEET and not sheet_rows and name not in workbook.sheetnames:
+        if name == UNASSIGNED_SHEET and not sheet_rows and not loose_by_sheet.get(name) \
+                and name not in workbook.sheetnames:
             continue
         if name not in workbook.sheetnames:
             _new_region_sheet(workbook, name, template)
         ensure_columns(workbook[name])
         remove_title_rows(workbook[name])
         workbook[name].freeze_panes = "D2"  # headers and hidden B:C stay in view
-        write_rows(workbook[name], sheet_rows)
+        write_rows(workbook[name], sheet_rows, loose_by_sheet.get(name, ()))
     for name in (SHEET_NAME, UNASSIGNED_SHEET):
-        if name in workbook.sheetnames and not (name == UNASSIGNED_SHEET and by_sheet.get(name)):
+        if name in workbook.sheetnames and not (
+                name == UNASSIGNED_SHEET and (by_sheet.get(name) or loose_by_sheet.get(name))):
             workbook.remove(workbook[name])
     order = [workbook[name] for name in REGION_SHEETS + (UNASSIGNED_SHEET,) if name in workbook.sheetnames]
     workbook._sheets = order + [sheet for sheet in workbook.worksheets if sheet not in order]
@@ -451,8 +478,9 @@ def refresh(workbook_path, from_date, to_date, hub_code=None, source_rows=None):
         ) from exc
     sheets = tracker_sheets(workbook)
     existing = {}
+    loose = []
     for sheet in sheets:
-        read_existing(sheet, existing)
+        read_existing(sheet, existing, loose)
     if source_rows is None:
         source_rows = fetch_lccs_rows(from_date, to_date, hub_code)
     merged, added, updated, unlisted = merge(existing, source_rows, remark_options(workbook))
@@ -480,11 +508,16 @@ def refresh(workbook_path, from_date, to_date, hub_code=None, source_rows=None):
         return True
 
     kept = {shipment_id: row for shipment_id, row in merged.items() if keep(shipment_id, row)}
-    write_region_sheets(workbook, kept, sheets)
+    write_region_sheets(workbook, kept, sheets, loose)
     save_in_place(workbook, workbook_path)
     result = {"added": added, "updated": updated, "removed": len(merged) - len(kept), "total": len(kept)}
     if unlisted:
         result["unlisted_remarks"] = unlisted
+    if loose:
+        counts = {}
+        for title, _row, _values in loose:
+            counts[title] = counts.get(title, 0) + 1
+        result["rows_without_id"] = counts
     return result
 
 
@@ -661,6 +694,9 @@ def main():
     )
     for remark in result.get("unlisted_remarks", ()):
         _report(f"Note: NDC_Remarks not in the NDC_List dropdown (kept as entered): {remark}")
+    for title, count in result.get("rows_without_id", {}).items():
+        _report(f"Note: '{title}' has {count} row(s) typed without an {ID_HEADER} "
+                "(kept as entered, below the LCCS rows).")
     return 0
 
 
