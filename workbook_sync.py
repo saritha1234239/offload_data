@@ -258,7 +258,7 @@ def _parse_lccs_tracker(sheet):
         values = [row[p] if p is not None and p < len(row) else None for p in positions]
         if not any(_text(value) for value in values):
             continue
-        # hidden column B, Org_Region; region sheets fall back to their own name
+        # hidden column B, Sheet_Region (destination zone); region sheets fall back to their own name
         region = (_text(row[1]).title() if len(row) > 1 else "") or default_region
         date_variants = _date_variants(values[0], region)
         origin, destination = _text(values[1]), _text(values[2])

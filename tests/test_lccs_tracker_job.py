@@ -31,7 +31,7 @@ def source(shipment_id, mawb, flight="LH 1", day="2026-11-16", etd="08:00:00"):
         "XAWBID": shipment_id, "XAWSDPRDT": day, "XAWBOOKLOC": "BOM", "XAWPKUPLOC": "DEL",
         "mawb_no": mawb, "VENDORNM": "Vendor", "SECTORMODE": "D", "XAWBMODE": "A",
         "XAWFLTNO": flight, "XAWSDPRTIME": etd, "XAWSARVTIME": "10:15:00", "total_cons": 4, "XAWPACKEGE": 3, "XAWBCDWGT": 10.5, "is_nfo": "",
-        "org_region": "WEST",
+        "dest_region": "WEST",
     }
 
 
@@ -108,7 +108,7 @@ class TrackerJobTests(unittest.TestCase):
     def test_region_is_written_to_hidden_column_b(self):
         refresh(self.path, date(2026, 11, 16), date(2026, 11, 16), source_rows=[source(1, "M1")])
         sheet = self.sheet()
-        self.assertEqual([sheet["B1"].value, sheet["B2"].value], ["Org_Region", "West"])
+        self.assertEqual([sheet["B1"].value, sheet["B2"].value], ["Sheet_Region", "West"])
         self.assertTrue(sheet.column_dimensions["B"].hidden)
 
     def test_dashboard_parser_reads_refreshed_tracker(self):
@@ -147,8 +147,8 @@ class TrackerJobTests(unittest.TestCase):
             parse_workbook(self.path.read_bytes())
 
     def test_rows_are_split_into_four_region_sheets(self):
-        rows = [dict(source(1, "W1"), org_region="WEST"), dict(source(2, "N1"), org_region="NORTH"),
-                dict(source(3, "S1"), org_region="SOUTH"), dict(source(4, "S2"), org_region="SOUTH")]
+        rows = [dict(source(1, "W1"), dest_region="WEST"), dict(source(2, "N1"), dest_region="NORTH"),
+                dict(source(3, "S1"), dest_region="SOUTH"), dict(source(4, "S2"), dest_region="SOUTH")]
         refresh(self.path, date(2026, 11, 16), date(2026, 11, 16), source_rows=rows)
         workbook = openpyxl.load_workbook(self.path)
         self.assertEqual(workbook.sheetnames, ["North", "West", "East", "South"])
@@ -177,17 +177,25 @@ class TrackerJobTests(unittest.TestCase):
         workbook["West"]["S2"] = 4
         workbook.save(self.path)
         refresh(self.path, date(2026, 11, 16), date(2026, 11, 16),
-                source_rows=[dict(source(1, "M1"), org_region="EAST")])
+                source_rows=[dict(source(1, "M1"), dest_region="EAST")])
         workbook = openpyxl.load_workbook(self.path)
         self.assertIsNone(workbook["West"]["H2"].value)
         self.assertEqual([workbook["East"]["H2"].value, workbook["East"]["S2"].value], ["M1", 4])
 
+    def test_sheet_follows_destination_zone_not_origin(self):
+        rows = [dict(source(1, "M1"), org_region="WEST", dest_region="NORTH")]  # BOM -> DEL
+        refresh(self.path, date(2026, 11, 16), date(2026, 11, 16), source_rows=rows)
+        workbook = openpyxl.load_workbook(self.path)
+        self.assertEqual([workbook["North"]["B2"].value, workbook["North"]["H2"].value], ["North", "M1"])
+        self.assertIsNone(workbook["West"]["H2"].value)
+        self.assertEqual(parse_workbook(self.path.read_bytes())["records"][0]["region"], "North")
+
     def test_unknown_region_goes_to_unassigned_sheet(self):
         refresh(self.path, date(2026, 11, 16), date(2026, 11, 16),
-                source_rows=[dict(source(1, "M1"), org_region=None)])
+                source_rows=[dict(source(1, "M1"), dest_region=None)])
         self.assertEqual(self.sheet("Unassigned")["H2"].value, "M1")
         refresh(self.path, date(2026, 11, 16), date(2026, 11, 16),
-                source_rows=[dict(source(1, "M1"), org_region="WEST")])
+                source_rows=[dict(source(1, "M1"), dest_region="WEST")])
         self.assertNotIn("Unassigned", openpyxl.load_workbook(self.path).sheetnames)
 
     def test_region_sheets_are_protected_except_team_columns(self):
@@ -229,17 +237,17 @@ class TrackerJobTests(unittest.TestCase):
         headers = list(TRACKER_COLUMNS[:3]) + ["Dest_region"] + list(TRACKER_COLUMNS[3:24])
         self._write_headers(headers)
         refresh(self.path, date(2026, 11, 16), date(2026, 11, 16),
-                source_rows=[dict(source(1, "M1"), dest_region="SOUTH")])
+                source_rows=[dict(source(1, "M1"), dest_region="WEST")])
         workbook = openpyxl.load_workbook(self.path)
         sheet = workbook["West"]
         self.assertEqual([sheet["F2"].value, sheet["G2"].value, sheet["H2"].value, sheet["I2"].value],
-                         ["DEL", "South", "BOM-DEL", "M1"])
+                         ["DEL", "West", "BOM-DEL", "M1"])
         workbook["West"]["T2"] = 3  # Offloaded bags, shifted one column right by Dest_region
         workbook["West"]["AB2"] = "Delayed"
         workbook.save(self.path)
 
         refresh(self.path, date(2026, 11, 16), date(2026, 11, 16),
-                source_rows=[dict(source(1, "M1"), dest_region="SOUTH")])
+                source_rows=[dict(source(1, "M1"), dest_region="WEST")])
         sheet = self.sheet()
         self.assertEqual([sheet["T2"].value, sheet["AB2"].value], [3, "Delayed"])
         self.assertFalse(sheet["T2"].protection.locked)
@@ -247,15 +255,15 @@ class TrackerJobTests(unittest.TestCase):
         validations = {str(v.formula1).lstrip("="): str(v.sqref) for v in sheet.data_validations.dataValidation}
         self.assertEqual(validations, {"NDC_Remarks_Options": "Y2:Y5000", '"Ontime,Delayed"': "AB2:AB5000"})
         record = parse_workbook(self.path.read_bytes())["records"][0]
-        self.assertEqual((record["mawb"], record["offloadedBags"], record["destRegion"]), ("M1", 3, "South"))
+        self.assertEqual((record["mawb"], record["offloadedBags"], record["destRegion"]), ("M1", 3, "West"))
 
     def test_sheet_without_dest_region_gets_it_after_dest(self):
         self._write_headers(TRACKER_COLUMNS[:24])
         refresh(self.path, date(2026, 11, 16), date(2026, 11, 16),
-                source_rows=[dict(source(1, "M1"), dest_region="NORTH")])
+                source_rows=[dict(source(1, "M1"), dest_region="WEST")])
         sheet = self.sheet()
         self.assertEqual([sheet["G1"].value, sheet["G2"].value, sheet["I2"].value],
-                         ["Dest_Region", "North", "M1"])
+                         ["Dest_Region", "West", "M1"])
 
     def test_status_formula_moves_with_its_row_and_fills_new_rows(self):
         refresh(self.path, date(2026, 11, 16), date(2026, 11, 16), source_rows=[source(2, "M2")])

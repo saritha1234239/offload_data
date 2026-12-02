@@ -298,7 +298,8 @@ def map_lccs_row(source, manual=None, remark_options=NDC_REMARK_OPTIONS):
     ]
     if len(values) != len(TRACKER_COLUMNS):
         raise TrackerDataError("Mapped tracker row does not match the tracker columns.")
-    region = _text(_value(source, "org_region", "HUBZONE")).title()
+    # The region sheet follows the destination hub's zone (changed from origin on 2026-12-02).
+    region = values[DEST_REGION_INDEX]
     return {"shipment_id": shipment_id, "region": region, "values": values}
 
 

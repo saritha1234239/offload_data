@@ -49,7 +49,7 @@ FIRST_COLUMN = 4  # D
 ID_COLUMN = 3  # C, hidden
 ID_HEADER = "LCCS_ID"
 REGION_COLUMN = 2  # B, hidden
-REGION_HEADER = "Org_Region"
+REGION_HEADER = "Sheet_Region"  # destination hub's zone; picks the region sheet
 MIN_DROPDOWN_ROWS = 5000
 TRACKER_START_DATE = date(2026, 11, 16)  # first departure date the tracker holds
 SHEET_PASSWORD_ENV = "TRACKER_SHEET_PASSWORD"  # optional, in .env
@@ -274,8 +274,8 @@ def merge(existing, source_rows, options=NDC_REMARK_OPTIONS):
             updated += 1
         else:
             added += 1
-        previous_region = merged.get(record["shipment_id"], ("", None))[0]
-        merged[record["shipment_id"]] = (record.get("region") or previous_region, record["values"])
+        # LCCS decides the sheet every refresh; no zone means the "Unassigned" sheet.
+        merged[record["shipment_id"]] = (record.get("region") or "", record["values"])
     return merged, added, updated, unlisted
 
 
