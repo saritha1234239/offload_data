@@ -25,6 +25,7 @@ CONFIG_DIRECTORY = Path(
     or Path.home()
 ) / "OffloadDashboard"
 CONFIG_PATH = CONFIG_DIRECTORY / "sync-config.json"
+SNAPSHOT_NAME = "tracker-latest.xlsx"  # saved in CONFIG_DIRECTORY by the co-authoring refresh
 LOG_PATH = CONFIG_DIRECTORY / "dashboard-sync.log"
 MAX_LOG_BYTES = 512 * 1024
 RETRY_ATTEMPTS = 4
@@ -86,6 +87,23 @@ def configure(workbook_path, endpoint):
     print(f"Sync settings saved to {CONFIG_PATH}; upload token saved to {ENV_FILE}")
 
 
+def newest_workbook(workbook_path, snapshot_path=None):
+    """The OneDrive copy, or the co-authoring refresh's snapshot if that is newer.
+
+    When the refresh edits the online workbook directly, OneDrive may take a while
+    to bring the change down to this laptop; the snapshot it saves is then newer.
+    """
+    snapshot = Path(snapshot_path or CONFIG_DIRECTORY / SNAPSHOT_NAME)
+    workbook = Path(workbook_path).expanduser()
+    try:
+        if snapshot.is_file() and (not workbook.is_file()
+                                   or snapshot.stat().st_mtime > workbook.stat().st_mtime):
+            return snapshot
+    except OSError:
+        pass
+    return workbook
+
+
 def sync_once():
     if not CONFIG_PATH.is_file():
         raise WorkbookSyncError(
@@ -103,7 +121,7 @@ def sync_once():
     if not endpoint.startswith("https://"):
         raise WorkbookSyncError("The saved sync configuration is incomplete.")
 
-    content = _read_workbook(workbook_path)
+    content = _read_workbook(newest_workbook(workbook_path))
     request = Request(
         endpoint,
         data=content,

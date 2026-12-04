@@ -577,6 +577,223 @@ def _save_through_excel(workbook, original_bytes, original_layout, original_exte
     write_bytes_in_place(data, workbook_path)
 
 
+SNAPSHOT_PATH = CONFIG_DIRECTORY / "tracker-latest.xlsx"  # read by the dashboard upload
+
+
+def grid_layout(grid):
+    """layout() for a sheet read from Excel: {row: tuple of values} -> (header_row, columns)."""
+    wanted = [_header_key(name) for name in TRACKER_COLUMNS]
+    for row in range(1, HEADER_SEARCH_ROWS + 1):
+        cells = grid.get(row)
+        if not cells:
+            continue
+        keyed = [(column, _header_key(cells[column - 1])) for column in range(FIRST_COLUMN, len(cells) + 1)]
+        used = set()
+        columns = []
+        for key in wanted:
+            match = next((c for c, k in keyed if k == key and c not in used), None)
+            columns.append(match)
+            if match:
+                used.add(match)
+        if all(c for i, c in enumerate(columns) if i not in OPTIONAL_COLUMNS):
+            return row, columns
+    raise TrackerJobError(
+        f"has no row with the tracker headers (Departure_Date ... Status) within the first {HEADER_SEARCH_ROWS} rows."
+    )
+
+
+def _online_remark_options(workbook):
+    try:
+        cells = workbook.Names(NDC_FORMULA).RefersToRange.Value2
+    except Exception:
+        return NDC_REMARK_OPTIONS
+    if not isinstance(cells, tuple):
+        cells = ((cells,),)
+    options = tuple(str(v).strip() for row in cells for v in row if v not in (None, ""))
+    return options or NDC_REMARK_OPTIONS
+
+
+def coauthor_refresh(workbook_url, from_date, to_date, hub_code=None, source_rows=None,
+                     snapshot_path=SNAPSHOT_PATH):
+    """Refresh the online workbook as a co-author (see coauthor_refresh.py)."""
+    from coauthor_refresh import (CoauthorError, OnlineWorkbook, WorkbookBusyError, apply_writes,
+                                  excel_value, read_sheet, same_value, serial_to_iso, text_id)
+
+    if source_rows is None:
+        source_rows = fetch_lccs_rows(from_date, to_date, hub_code)  # before Excel opens
+    start = TRACKER_START_DATE.isoformat()
+    window = (from_date.isoformat(), to_date.isoformat())
+    returned = {str(_text_id(row)) for row in source_rows}
+    manual_indexes = set(MANUAL_COLUMNS)
+    try:
+        with OnlineWorkbook(workbook_url) as online:
+            workbook = online.workbook
+            names = [sheet.Name for sheet in workbook.Worksheets]
+            sheets = {}
+            for name in REGION_SHEETS + (UNASSIGNED_SHEET,):
+                if name in names:
+                    try:
+                        sheets[name] = read_sheet(workbook.Worksheets(name), grid_layout)
+                    except TrackerJobError as exc:
+                        raise TrackerJobError(f"'{name}' {exc}") from exc
+            if not sheets:
+                raise TrackerJobError("The online workbook has no North/West/East/South sheets.")
+
+            existing = {}
+            loose = {}
+            status_template = None
+            for sheet in sheets.values():
+                owned = [REGION_COLUMN, ID_COLUMN] + [c for c in sheet.columns if c]
+                last_used = sheet.header_row
+                for row in range(sheet.header_row + 1, max(sheet.grid) + 1):
+                    has_data = any(sheet.value(row, c) not in (None, "") for c in owned)
+                    if has_data:
+                        last_used = row
+                    shipment_id = text_id(sheet.value(row, ID_COLUMN))
+                    if not shipment_id:
+                        if has_data and any(sheet.value(row, c) not in (None, "") and not _is_formula(sheet.formula(row, c))
+                                            for c in owned):
+                            loose[sheet.name] = loose.get(sheet.name, 0) + 1
+                        continue
+                    if shipment_id in existing:
+                        raise TrackerJobError(
+                            f"{ID_HEADER} {shipment_id} appears more than once ('{sheet.name}' row {row}); "
+                            "delete the duplicate row before refreshing."
+                        )
+                    values = []
+                    for index, column in enumerate(sheet.columns):
+                        if not column:
+                            values.append(None)
+                            continue
+                        formula = sheet.formula(row, column)
+                        if _is_formula(formula):
+                            values.append(_formula_template(formula, row))
+                        elif index in DATE_INDEXES:
+                            values.append(serial_to_iso(sheet.value(row, column)))
+                        else:
+                            values.append(sheet.value(row, column))
+                    if status_template is None and _is_formula(values[STATUS_INDEX]):
+                        status_template = values[STATUS_INDEX]
+                    existing[shipment_id] = (sheet, row, values)
+                sheet.next_row = last_used + 1
+
+            options = _online_remark_options(workbook)
+            manual_by_id = {sid: manual_values(values) for sid, (_s, _r, values) in existing.items()}
+            unlisted = sorted({m["ndc_remarks"] for m in manual_by_id.values()
+                               if m.get("ndc_remarks") and m["ndc_remarks"] not in options})
+            records = map_lccs_rows(source_rows, manual_by_id, tuple(options) + tuple(unlisted))
+
+            counts = {"added": 0, "updated": 0, "moved": 0, "removed": 0, "cells": 0}
+
+            def set_cell(sheet, row, column, wanted, is_date=False, force=False):
+                if not force:
+                    current_formula = sheet.formula(row, column)
+                    if _is_formula(wanted):
+                        if current_formula == _formula_for_row(wanted, row):
+                            return
+                    elif not _is_formula(current_formula) and same_value(sheet.value(row, column), wanted, is_date):
+                        return
+                if _is_formula(wanted):
+                    wanted = _formula_for_row(wanted, row)
+                value, number_format = excel_value(wanted, is_date)
+                sheet.writes.append((row, column, value, number_format))
+                counts["cells"] += 1
+
+            def write_new_row(sheet, shipment_id, region, values):
+                row = sheet.next_row
+                sheet.next_row += 1
+                set_cell(sheet, row, REGION_COLUMN, region or None, force=True)
+                set_cell(sheet, row, ID_COLUMN, shipment_id, force=True)
+                for index, column in enumerate(sheet.columns):
+                    if column and values[index] not in (None, ""):
+                        set_cell(sheet, row, column, values[index], index in DATE_INDEXES, force=True)
+                lccs = [REGION_COLUMN, ID_COLUMN] + [c for i, c in enumerate(sheet.columns) if c and i not in manual_indexes]
+                team = [c for i, c in enumerate(sheet.columns) if c and i in manual_indexes]
+                sheet.locks.append((row, lccs, team))
+
+            def clear_row(sheet, row):
+                for column in [REGION_COLUMN, ID_COLUMN] + [c for c in sheet.columns if c]:
+                    if sheet.value(row, column) not in (None, "") or _is_formula(sheet.formula(row, column)):
+                        sheet.writes.append((row, column, None, None))
+                        counts["cells"] += 1
+
+            seen = set()
+            for record in records:
+                shipment_id = record["shipment_id"]
+                values = list(record["values"])
+                if str(values[0] or "")[:10] < start:
+                    continue
+                seen.add(shipment_id)
+                region = record.get("region") or ""
+                target = sheets.get(region_sheet_name(region))
+                if target is None:
+                    raise TrackerJobError(f"Shipment {shipment_id} needs a '{region_sheet_name(region)}' sheet.")
+                if shipment_id in existing:
+                    sheet, row, old = existing[shipment_id]
+                    if sheet is target:
+                        counts["updated"] += 1
+                        set_cell(sheet, row, REGION_COLUMN, region or None)
+                        for index, column in enumerate(sheet.columns):
+                            if column and index not in manual_indexes:
+                                set_cell(sheet, row, column, values[index], index in DATE_INDEXES)
+                        continue
+                    counts["moved"] += 1  # destination region changed: carry the team's entries
+                    for index in manual_indexes:
+                        values[index] = old[index]
+                    write_new_row(target, shipment_id, region, values)
+                    clear_row(sheet, row)
+                    continue
+                counts["added"] += 1
+                if status_template and values[STATUS_INDEX] in (None, ""):
+                    values[STATUS_INDEX] = status_template
+                write_new_row(target, shipment_id, region, values)
+
+            for shipment_id, (sheet, row, old) in existing.items():
+                if shipment_id in seen:
+                    continue
+                day = str(old[0] or "")[:10]
+                drop = day < start or (window[0] <= day <= window[1] and hub_code is None and returned)
+                if drop:
+                    counts["removed"] += 1
+                    clear_row(sheet, row)
+
+            for sheet in sheets.values():
+                if sheet.writes or sheet.locks:
+                    owned = [REGION_COLUMN, ID_COLUMN] + [c for c in sheet.columns if c]
+                    apply_writes(sheet, owned)
+
+            # Check before anything is saved: every shipment exactly once.
+            expected = len(existing) + counts["added"] - counts["removed"]
+            found = []
+            for sheet in sheets.values():
+                last = max(sheet.next_row, max(sheet.grid))
+                cells = sheet.com.Range(f"C{sheet.header_row + 1}:C{last}").Value2
+                found.extend(text_id(v) for (v,) in cells if text_id(v))
+            if len(found) != expected or len(set(found)) != len(found):
+                raise TrackerJobError(
+                    f"Check failed: {len(found)} shipment rows ({len(set(found))} distinct) instead of {expected}; "
+                    "the online workbook was not saved."
+                )
+            if snapshot_path:
+                snapshot_path = Path(snapshot_path)
+                snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = snapshot_path.with_suffix(".tmp.xlsx")
+                workbook.SaveCopyAs(str(temporary))
+                os.replace(temporary, snapshot_path)
+            online.save = True
+    except WorkbookBusyError as exc:
+        raise WorkbookLockedError(str(exc)) from exc  # retried every 5 minutes
+    except CoauthorError as exc:
+        raise TrackerJobError(str(exc)) from exc
+    result = {"added": counts["added"], "updated": counts["updated"], "removed": counts["removed"],
+              "total": expected, "moved": counts["moved"], "cells": counts["cells"]}
+    if unlisted:
+        result["unlisted_remarks"] = unlisted
+    if loose:
+        result["rows_without_id"] = loose
+    return result
+
+
 def refresh(workbook_path, from_date, to_date, hub_code=None, source_rows=None):
     workbook_path = Path(workbook_path)
     if not workbook_path.is_file():
@@ -650,13 +867,14 @@ def is_lccs_unreachable(exc):
 
 def refresh_with_retry(workbook_path, from_date, to_date, hub_code=None,
                        attempts=LOCK_RETRY_ATTEMPTS, wait_seconds=LOCK_RETRY_SECONDS, sleep=time.sleep,
-                       connect_wait_seconds=CONNECT_RETRY_SECONDS, retry_budget_seconds=RETRY_BUDGET_SECONDS):
+                       connect_wait_seconds=CONNECT_RETRY_SECONDS, retry_budget_seconds=RETRY_BUDGET_SECONDS,
+                       runner=None):
     """Refresh, retrying while the workbook is open in desktop Excel or LCCS is unreachable."""
     waited = 0
     lock_attempt = 0
     while True:
         try:
-            return refresh(workbook_path, from_date, to_date, hub_code)
+            return (runner or refresh)(workbook_path, from_date, to_date, hub_code)
         except WorkbookLockedError as exc:
             lock_attempt += 1
             if lock_attempt == attempts or waited + wait_seconds > retry_budget_seconds:
@@ -674,11 +892,32 @@ def refresh_with_retry(workbook_path, from_date, to_date, hub_code=None,
             waited += connect_wait_seconds
 
 
-def saved_workbook():
+WRITE_MODES = ("local", "coauthor")
+
+
+def _job_config():
     try:
-        return Path(json.loads(JOB_CONFIG_PATH.read_text(encoding="utf-8"))["workbookPath"])
-    except (OSError, KeyError, ValueError):
-        return None
+        return json.loads(JOB_CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_job_config(**changes):
+    config = _job_config()
+    config.update(changes)
+    CONFIG_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    JOB_CONFIG_PATH.write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+
+def saved_workbook():
+    path = _job_config().get("workbookPath")
+    return Path(path) if path else None
+
+
+def saved_write_mode():
+    """'coauthor': edit the online workbook through Excel; 'local': rewrite the OneDrive file."""
+    mode = _job_config().get("writeMode", "local")
+    return mode if mode in WRITE_MODES else "local"
 
 
 def set_workbook(path):
@@ -686,9 +925,15 @@ def set_workbook(path):
     if not path.is_file():
         raise TrackerJobError(f"Tracker workbook not found: {path}")
     tracker_sheets(openpyxl.load_workbook(path))
-    CONFIG_DIRECTORY.mkdir(parents=True, exist_ok=True)
-    JOB_CONFIG_PATH.write_text(json.dumps({"workbookPath": str(path)}, indent=2), encoding="utf-8")
+    _save_job_config(workbookPath=str(path))
     print(f"Tracker workbook saved: {path}")
+
+
+def set_write_mode(mode):
+    if mode not in WRITE_MODES:
+        raise TrackerJobError(f"Write mode must be one of: {', '.join(WRITE_MODES)}.")
+    _save_job_config(writeMode=mode)
+    print(f"Tracker write mode: {mode}")
 
 
 def allow_task_on_battery(task_name):
@@ -778,12 +1023,17 @@ def main():
     parser.add_argument("--hub", help="Optional origin hub code; default is all hubs.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--set-workbook", metavar="PATH", help="Save the shared tracker workbook location.")
+    mode.add_argument("--set-write-mode", choices=WRITE_MODES,
+                      help="coauthor: edit the online workbook through Excel; local: rewrite the OneDrive file.")
     mode.add_argument("--install-task", action="store_true", help="Refresh automatically every hour.")
     mode.add_argument("--remove-task", action="store_true", help="Stop the hourly refresh.")
     args = parser.parse_args()
     try:
         if args.set_workbook:
             set_workbook(args.set_workbook)
+            return 0
+        if args.set_write_mode:
+            set_write_mode(args.set_write_mode)
             return 0
         if args.install_task:
             install_task()
@@ -800,19 +1050,37 @@ def main():
     if from_date > to_date:
         parser.error("--from-date must be on or before --to-date")
     workbook = args.workbook or saved_workbook() or DEFAULT_WORKBOOK
+    runner = None
+    coauthor = saved_write_mode() == "coauthor" and not args.workbook
     try:
-        result = refresh_with_retry(workbook, from_date, to_date, args.hub)
+        if coauthor:
+            from coauthor_refresh import CoauthorError, workbook_url
+            try:
+                url = _job_config().get("workbookUrl") or workbook_url(workbook)
+            except CoauthorError as exc:
+                raise TrackerJobError(str(exc)) from exc
+
+            def runner(_path, start, end, hub):
+                return coauthor_refresh(url, start, end, hub)
+        result = refresh_with_retry(workbook, from_date, to_date, args.hub, runner=runner)
     except (OSError, LccsConfigError, TrackerDataError, TrackerJobError) as exc:
         _report(f"Tracker refresh failed: {exc}", error=True)
         return 1
     except Exception as exc:  # database driver errors
         _report(f"Tracker refresh failed: {type(exc).__name__}: {exc}", error=True)
         return 1
-    _report(
-        f"Tracker updated for {from_date} to {to_date}: "
-        f"{result['added']} added, {result['updated']} refreshed, "
-        f"{result['removed']} rows removed, {result['total']} rows total."
-    )
+    if coauthor:
+        _report(
+            f"Tracker updated online (co-authoring) for {from_date} to {to_date}: "
+            f"{result['added']} added, {result['cells']} cells changed, {result['moved']} moved, "
+            f"{result['removed']} rows emptied, {result['total']} rows total."
+        )
+    else:
+        _report(
+            f"Tracker updated for {from_date} to {to_date}: "
+            f"{result['added']} added, {result['updated']} refreshed, "
+            f"{result['removed']} rows removed, {result['total']} rows total."
+        )
     for remark in result.get("unlisted_remarks", ()):
         _report(f"Note: NDC_Remarks not in the NDC_List dropdown (kept as entered): {remark}")
     for title, count in result.get("rows_without_id", {}).items():
