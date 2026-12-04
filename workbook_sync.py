@@ -193,8 +193,13 @@ TRACKER_HEADERS = (
 TRACKER_OPTIONAL_HEADERS = {"Dest_Region"}
 
 
+# Headers the team renamed in the workbook, read as the original column.
+TRACKER_HEADER_ALIASES = {"estimatedimpactcons": "impactedcons"}
+
+
 def _tracker_header_key(value):
-    return re.sub(r"[^a-z0-9]", "", _text(value).lower())
+    key = re.sub(r"[^a-z0-9]", "", _text(value).lower())
+    return TRACKER_HEADER_ALIASES.get(key, key)
 
 
 def _tracker_columns(row):

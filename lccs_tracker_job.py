@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import time
+import warnings
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
 from env_file import env_value
+from excel_writer import ExcelWriterError, excel_available, fragile_features, sheet_plan, write_with_excel
 
 from lccs_connection import CONFIG_DIRECTORY, LccsConfigError, connect
 from lccs_tracker import (
@@ -140,8 +142,13 @@ HEADER_SEARCH_ROWS = 10
 OPTIONAL_COLUMNS = {DEST_REGION_INDEX}  # added later; inserted after "Dest" if missing
 
 
+# Headers the team renamed in the workbook, read as the original column.
+HEADER_ALIASES = {"estimatedimpactcons": "impactedcons"}
+
+
 def _header_key(value):
-    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+    key = re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+    return HEADER_ALIASES.get(key, key)
 
 
 def layout(sheet):
@@ -472,10 +479,14 @@ def save_in_place(workbook, path):
     OneDrive see a deleted file plus a new one, which breaks existing sharing links.
     Writing into the same file keeps its OneDrive identity, so links keep working.
     """
-    path = Path(path)
     buffer = io.BytesIO()
     workbook.save(buffer)
-    data = buffer.getvalue()
+    write_bytes_in_place(buffer.getvalue(), path)
+
+
+def write_bytes_in_place(data, path):
+    """Overwrite the file's contents with `data`, keeping the same file (see save_in_place)."""
+    path = Path(path)
     try:
         handle = open(path, "r+b")
     except PermissionError as exc:
@@ -498,17 +509,90 @@ def save_in_place(workbook, path):
             raise
 
 
+def _last_data_row(sheet):
+    """Last row with a value in the columns the refresh owns (0 if none)."""
+    header, columns = layout(sheet)
+    owned = [REGION_COLUMN, ID_COLUMN] + [c for c in columns if c]
+    last = 0
+    for row in range(header + 1, sheet.max_row + 1):
+        if any(sheet.cell(row, column).value not in (None, "") for column in owned):
+            last = row
+    return last
+
+
+def _save_through_excel(workbook, original_bytes, original_layout, original_extent,
+                        kept, loose, fragile, workbook_path):
+    """Write the prepared region sheets into the original file through Excel.
+
+    `workbook` holds the region sheets exactly as the refresh wants them; only their
+    tracker columns are copied into the original file, so every other sheet and
+    feature the team added is kept by Excel as it was.
+    """
+    what = ", ".join(sorted(set(fragile)))
+    staged = {sheet.title: sheet for sheet in workbook.worksheets
+              if sheet.title in REGION_SHEETS + (UNASSIGNED_SHEET,)}
+    if set(staged) != set(original_layout) or any(
+            layout(staged[name]) != original_layout[name] for name in staged):
+        raise TrackerJobError(
+            "The region sheets need a structural change (a new sheet or column), but the "
+            f"workbook has features only Excel keeps ({what}). Ask for the change to be made by hand."
+        )
+    if not excel_available():
+        raise TrackerJobError(f"The workbook has features only Excel keeps ({what}); Excel is not available here.")
+    data_rows = {}
+    for region, _values in kept.values():
+        name = region_sheet_name(region)
+        data_rows[name] = data_rows.get(name, 0) + 1
+    loose_rows = {}
+    for title, _row, _values in loose:
+        name = region_sheet_name(title)
+        loose_rows[name] = loose_rows.get(name, 0) + 1
+    plans = []
+    for name, sheet in staged.items():
+        header, columns = layout(sheet)
+        owned = [REGION_COLUMN, ID_COLUMN] + [c for c in columns if c]
+        plans.append(sheet_plan(
+            sheet, owned, header + 1,
+            date_columns=[columns[i] for i in DATE_INDEXES if columns[i]],
+            manual_columns=[columns[i] for i in MANUAL_COLUMNS if columns[i]],
+            data_rows=data_rows.get(name, 0), loose_rows=loose_rows.get(name, 0),
+            clear_to=original_extent.get(name, 0),
+        ))
+    try:
+        data = write_with_excel(original_bytes, plans, password=env_value(SHEET_PASSWORD_ENV),
+                                work_directory=CONFIG_DIRECTORY / "excel-work")
+    except ExcelWriterError as exc:
+        raise TrackerJobError(str(exc)) from exc
+    # Check Excel's result before it replaces the shared workbook.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        check = openpyxl.load_workbook(io.BytesIO(data), read_only=True)
+    found = 0
+    for name in staged:
+        rows = check[name].iter_rows(min_row=original_layout[name][0] + 1, min_col=ID_COLUMN,
+                                     max_col=ID_COLUMN, values_only=True)
+        found += sum(1 for (value,) in rows if value not in (None, ""))
+    if found != len(kept):
+        raise TrackerJobError(f"Excel wrote {found} shipment rows instead of {len(kept)}; the workbook was not changed.")
+    write_bytes_in_place(data, workbook_path)
+
+
 def refresh(workbook_path, from_date, to_date, hub_code=None, source_rows=None):
     workbook_path = Path(workbook_path)
     if not workbook_path.is_file():
         raise TrackerJobError(f"Tracker workbook not found: {workbook_path}")
     try:
-        workbook = openpyxl.load_workbook(workbook_path)
+        original_bytes = workbook_path.read_bytes()
     except PermissionError as exc:
         raise WorkbookLockedError(
             f"Could not open {workbook_path.name}; it is open in desktop Excel. Close it, or use Excel for the web."
         ) from exc
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # "extension is not supported": kept by the Excel writer
+        workbook = openpyxl.load_workbook(io.BytesIO(original_bytes))
     sheets = tracker_sheets(workbook)
+    original_layout = {sheet.title: layout(sheet) for sheet in sheets}
+    original_extent = {sheet.title: _last_data_row(sheet) for sheet in sheets}
     existing = {}
     loose = []
     for sheet in sheets:
@@ -541,7 +625,12 @@ def refresh(workbook_path, from_date, to_date, hub_code=None, source_rows=None):
 
     kept = {shipment_id: row for shipment_id, row in merged.items() if keep(shipment_id, row)}
     write_region_sheets(workbook, kept, sheets, loose)
-    save_in_place(workbook, workbook_path)
+    fragile = fragile_features(original_bytes)
+    if fragile:
+        _save_through_excel(workbook, original_bytes, original_layout, original_extent,
+                            kept, loose, fragile, workbook_path)
+    else:
+        save_in_place(workbook, workbook_path)
     result = {"added": added, "updated": updated, "removed": len(merged) - len(kept), "total": len(kept)}
     if unlisted:
         result["unlisted_remarks"] = unlisted

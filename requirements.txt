@@ -3,3 +3,4 @@ msal>=1.31,<2
 playwright>=1.50,<2
 PyMySQL==1.1.1
 python-dotenv>=1.0,<2
+pywin32==308; sys_platform == "win32"  # tracker refresh writes through Excel on the laptop
