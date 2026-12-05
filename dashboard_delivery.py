@@ -59,7 +59,16 @@ def render_dashboard(url=None):
             launch_options = {"headless": True, "args": ["--no-sandbox"]}
             if chromium_path:
                 launch_options["executable_path"] = chromium_path
-            browser = playwright.chromium.launch(**launch_options)
+            try:
+                browser = playwright.chromium.launch(**launch_options)
+            except PlaywrightError as launch_error:
+                # Playwright's own Chromium goes missing when the package is updated
+                # without "playwright install"; Microsoft Edge is on every Windows laptop.
+                if chromium_path or os.name != "nt":
+                    raise
+                LOGGER.warning("Playwright's Chromium did not start (%s); using Microsoft Edge.",
+                               str(launch_error).splitlines()[0])
+                browser = playwright.chromium.launch(channel="msedge", headless=True)
             try:
                 page = browser.new_page(
                     viewport={"width": 1440, "height": 1000},
@@ -86,7 +95,8 @@ def render_dashboard(url=None):
     except PlaywrightTimeoutError as exc:
         raise DeliveryError("Timed out while loading the dashboard for its snapshot.") from exc
     except PlaywrightError as exc:
-        raise DeliveryError("Could not render the dashboard snapshot in Chromium.") from exc
+        reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+        raise DeliveryError(f"Could not render the dashboard snapshot in Chromium: {reason}") from exc
 
 
 def build_email(snapshot, recipients, sender, now=None):
