@@ -25,7 +25,16 @@ function updateLastRefreshStamp() {
 if (!Array.isArray(records) || records.length === 0) {
   const error = document.createElement("p");
   error.className = "load-error";
-  error.textContent = "Could not load workbook-data.js. Keep it in the same folder as dashboard.html and reload.";
+  if (window.offloadWorkbookWaiting) {
+    // The service restarted and has no upload yet: wait for the tracker laptop instead
+    // of showing old figures. Check again every minute.
+    error.textContent = "Waiting for the latest data from the LH Performance Tracker. "
+      + "The dashboard fills in within about 5 minutes of the tracker laptop's next upload "
+      + "(the laptop must be on and connected). This page checks again every minute.";
+    setTimeout(() => window.location.reload(), 60000);
+  } else {
+    error.textContent = "Could not load workbook-data.js. Keep it in the same folder as dashboard.html and reload.";
+  }
   document.querySelector(".filters").after(error);
   throw new Error("Workbook data is unavailable.");
 }
@@ -225,7 +234,7 @@ function drawRegion(rows) {
   const network = rateFor(shipmentRows);
   const maxBags = Math.max(1, ...groups.map(group => group.rate === null ? group.totalBags : group.eligibleBags));
   $("regionChart").innerHTML = groups.length
-    ? `<div class="table-head region-layout"><span>Origin region</span><span></span><span>Rate</span><span class="count">Offloaded / bags</span><span class="count">Impacted cons.</span></div>` +
+    ? `<div class="table-head region-layout"><span>Destination region</span><span></span><span>Rate</span><span class="count">Offloaded / bags</span><span class="count">Impacted cons.</span></div>` +
       groups.map(group => `<div class="bar-row region-layout" title="${escapeHtml(group.name)}: ${group.rate === null ? `${numberText(group.totalBags)} total bags; no valid offload data` : formatPct(group.rate)}">
         <span class="bar-label">${escapeHtml(group.name)}</span><div class="track-cell"><div class="bar-track threshold" style="--threshold:${Math.min(network,100)}%"><div class="bar-fill${group.rate === null ? " bar-no-data" : ""}" style="width:${(group.rate === null ? group.totalBags : group.eligibleBags) / maxBags * 100}%"><span class="bar-before" style="width:${group.rate === null ? 0 : Math.max(0,100-group.rate)}%"></span><span class="bar-after" style="width:${group.rate === null ? 0 : Math.min(group.rate,100)}%"></span></div></div></div>
         <span class="value">${group.rate === null ? "—" : formatPct(group.rate)}</span><span class="count">${group.rate === null ? (group.totalBags ? `0 / ${numberText(group.totalBags)}` : "No valid bag data") : `${numberText(group.offloadedBags)} / ${numberText(group.eligibleBags)}`}</span><span class="count">${numberText(group.impactedCons)}</span></div>`).join("")
@@ -246,7 +255,7 @@ function drawRemarks(rows) {
   }).sort((a, b) => a.name.localeCompare(b.name));
 
   $("reasonChart").innerHTML = groups.length
-    ? `<div class="table-head reason-layout"><span>Origin region</span><span></span><span>With remark</span><span class="count">Offloaded bags</span><span class="count">Impacted cons.</span></div>` +
+    ? `<div class="table-head reason-layout"><span>Destination region</span><span></span><span>With remark</span><span class="count">Offloaded bags</span><span class="count">Impacted cons.</span></div>` +
       groups.map(group => `<div class="bar-row reason-layout" title="${escapeHtml(group.name)}: ${numberText(group.withRemark)} bags with a remark, ${numberText(group.withoutRemark)} bags without a remark">
         <span class="bar-label">${escapeHtml(group.name)}</span><div class="track-cell"><div class="bar-track"><div class="bar-fill" style="width:100%"><span class="bar-reason" style="width:${group.rate}%"></span><span class="bar-missing" style="width:${100 - group.rate}%"></span></div></div></div>
         <span class="value">${formatPct(group.rate)} (${numberText(group.withRemark)})</span><span class="count">${numberText(group.totalOffloadedBags)}</span><span class="count">${numberText(group.impactedCons)}</span></div>`).join("")

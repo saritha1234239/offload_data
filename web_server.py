@@ -309,7 +309,7 @@ if __name__ == "__main__":
             print(f"Initial refresh warning: {exc}")
     else:
         if UPLOAD_TOKEN_CONFIGURED:
-            print("Serving the bundled snapshot until an authenticated local workbook upload arrives.")
+            print("Showing 'waiting for data' until an authenticated local workbook upload arrives.")
         else:
             print("Serving the bundled workbook-data.js snapshot until workbook auto-sync succeeds.")
 
